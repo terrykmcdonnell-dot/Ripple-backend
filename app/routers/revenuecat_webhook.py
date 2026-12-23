@@ -217,6 +217,9 @@ def _transfer_destination_ids(event: dict[str, Any]) -> list[str]:
     return [str(x).strip() for x in raw if str(x).strip()]
 
 
+_ROW_COLUMNS = "id, rc_subscription_plan, rc_subscription_status"
+
+
 def _rc_payload(rc_customer_id: str, status: str, plan: str) -> dict[str, str]:
     return {
         "rc_customer_id": rc_customer_id,
@@ -230,6 +233,21 @@ def _row_id(result: Any) -> int | None:
     if isinstance(data, dict) and data.get("id") is not None:
         return int(data["id"])
     return None
+
+
+def _keeps_lifetime(result: Any, new_plan: str) -> bool:
+    """
+    True when the existing row already holds an active Lifetime and this event is about another
+    plan (e.g. an old monthly test subscription renewing or expiring, or a TRANSFER with an
+    unknown plan). Lifetime never expires, so such events must not overwrite it. A refund of the
+    Lifetime itself carries plan "lifetime" and is still applied.
+    """
+    data = getattr(result, "data", None)
+    if not isinstance(data, dict) or new_plan == "lifetime":
+        return False
+    plan = str(data.get("rc_subscription_plan") or "").strip().lower()
+    status = str(data.get("rc_subscription_status") or "").strip().lower()
+    return plan == "lifetime" and status == "active"
 
 
 async def _upsert_subscription_for_auth_user(
@@ -252,18 +270,27 @@ async def _upsert_subscription_for_auth_user(
 
     sb = get_supabase()
     payload = _rc_payload(rc_customer_id, status, plan)
-    by_auth = sb.table("users").select("id").eq("auth_user_id", uid).maybe_single().execute()
+    by_auth = (
+        sb.table("users").select(_ROW_COLUMNS).eq("auth_user_id", uid).maybe_single().execute()
+    )
     row_id = _row_id(by_auth)
     if row_id is not None:
+        if _keeps_lifetime(by_auth, plan):
+            logger.info("RevenueCat webhook: keep Lifetime for app_user_id=%s (event plan=%s)", uid, plan)
+            return True
         sb.table("users").update(payload).eq("id", row_id).execute()
         return True
 
     profile = await _auth_profile_for_app_user_id(sb_url, service_key, uid)
     email = (profile or {}).get("email") or ""
     if email:
-        by_email = sb.table("users").select("id").eq("email", email).maybe_single().execute()
+        by_email = sb.table("users").select(_ROW_COLUMNS).eq("email", email).maybe_single().execute()
         row_id = _row_id(by_email)
         if row_id is not None:
+            if _keeps_lifetime(by_email, plan):
+                logger.info("RevenueCat webhook: keep Lifetime for app_user_id=%s (event plan=%s)", uid, plan)
+                sb.table("users").update({"auth_user_id": uid}).eq("id", row_id).execute()
+                return True
             sb.table("users").update({**payload, "auth_user_id": uid}).eq("id", row_id).execute()
             return True
 
